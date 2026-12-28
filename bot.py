@@ -22,7 +22,8 @@ TIMEFRAMES = {"4H": ("4h", timedelta(hours=4)), "1D": ("1D", timedelta(days=1)),
               "1W": ("W-SUN", timedelta(days=7))}
 # fewer 1H bars than this means the feed has a hole: skip the candle
 MIN_BARS = {"4H": 3, "1D": 18, "1W": 80}
-GRACE = timedelta(minutes=2)          # wait after close before confirming
+GRACE = timedelta(seconds=5)          # Deriv (live data)
+YAHOO_GRACE = timedelta(minutes=2)    # fallback feed
 FUTURES_GRACE = timedelta(minutes=15) # free futures data is delayed
 MAX_AGE = timedelta(hours=12)        # don't send old setups
 HISTORY = Path("history.json")
@@ -114,7 +115,47 @@ def send(text):
     return False
 
 
+# Yahoo ticker -> Deriv symbol. Anything missing or failing uses Yahoo.
+DERIV = {"EURUSD=X": "frxEURUSD", "GBPUSD=X": "frxGBPUSD", "JPY=X": "frxUSDJPY",
+         "GBPJPY=X": "frxGBPJPY", "AUDUSD=X": "frxAUDUSD", "NZDUSD=X": "frxNZDUSD",
+         "CHF=X": "frxUSDCHF", "GC=F": "frxXAUUSD", "BTC-USD": "cryBTCUSD",
+         "ETH-USD": "cryETHUSD", "NQ=F": "OTC_NDX", "NIY=F": "OTC_N225",
+         "YM=F": "OTC_DJI"}
+DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
+
+def fetch_deriv(symbol):
+    from websocket import create_connection
+    ws = create_connection(DERIV_URL, timeout=20)
+    try:
+        ws.send(json.dumps({"ticks_history": symbol, "end": "latest", "count": 1500,
+                            "style": "candles", "granularity": 3600,
+                            "adjust_start_time": 1}))
+        reply = json.loads(ws.recv())
+    finally:
+        ws.close()
+    if "error" in reply or not reply.get("candles"):
+        raise RuntimeError(reply.get("error", {}).get("message", "no candles"))
+    df = pd.DataFrame(reply["candles"])
+    df.index = pd.to_datetime(df["epoch"].astype("int64"), unit="s", utc=True)
+    return df.rename(columns={"open": "Open", "high": "High", "low": "Low",
+                              "close": "Close"})[["Open", "High", "Low", "Close"]].astype(float)
+
+
 def fetch(ticker):
+    if ticker in DERIV:
+        try:
+            df = fetch_deriv(DERIV[ticker])
+            df.attrs["grace"] = GRACE
+            return df
+        except Exception as e:
+            print(DERIV[ticker], "Deriv failed, using Yahoo:", e)
+    df = fetch_yahoo(ticker)
+    df.attrs["grace"] = FUTURES_GRACE if ticker.endswith("=F") else YAHOO_GRACE
+    return df
+
+
+def fetch_yahoo(ticker):
     import yfinance as yf
     for attempt in range(3):
         try:
@@ -150,7 +191,7 @@ def scan(now, history, fetcher=fetch, sender=send):
         try:
             hourly = fetcher(ticker)
             for tf in TIMEFRAMES:
-                grace = FUTURES_GRACE if ticker.endswith("=F") else GRACE
+                grace = hourly.attrs.get("grace", GRACE)
                 record_sweep(symbol, tf, hourly, session, now, history)
                 candles = build_candles(hourly, tf, session, now, grace)
                 if len(candles) < 2:
@@ -198,8 +239,8 @@ def main():
     if close > now:
         four_hour = close.hour % 4 == 0 or close.astimezone(NY).hour % 4 == 1
         if four_hour:   # a 4H/daily/weekly candle closes: confirm after it does
-            for wait in (GRACE, FUTURES_GRACE):
-                sleep_until(close + wait + timedelta(seconds=30))
+            for wait in (GRACE, YAHOO_GRACE, FUTURES_GRACE):
+                sleep_until(close + wait + timedelta(seconds=3))
                 failed = scan(datetime.now(timezone.utc), history)
     if not HISTORY.exists():
         HISTORY.write_text("{}")
