@@ -1,0 +1,213 @@
+"""CRT Spotter: detects CRT setups on 4H / 1D / 1W and alerts via Telegram."""
+import json, os, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+
+# name: (Yahoo ticker, price decimals, session)
+SYMBOLS = {
+    "EUR/USD": ("EURUSD=X", 5, "ny"), "GBP/USD": ("GBPUSD=X", 5, "ny"),
+    "USD/JPY": ("JPY=X", 3, "ny"),    "GBP/JPY": ("GBPJPY=X", 3, "ny"),
+    "AUD/USD": ("AUDUSD=X", 5, "ny"), "NZD/USD": ("NZDUSD=X", 5, "ny"),
+    "USD/CHF": ("CHF=X", 5, "ny"),
+    "XAU/USD": ("GC=F", 2, "ny"),      # COMEX gold futures, not spot
+    "BTC/USD": ("BTC-USD", 2, "utc"), "ETH/USD": ("ETH-USD", 2, "utc"),
+    "NASDAQ": ("NQ=F", 2, "ny"),      "JP225": ("NIY=F", 0, "ny"),
+    "DOW JONES": ("YM=F", 0, "ny"),   "USOIL": ("CL=F", 2, "ny"),
+}
+TIMEFRAMES = {"4H": ("4h", timedelta(hours=4)), "1D": ("1D", timedelta(days=1)),
+              "1W": ("W-SUN", timedelta(days=7))}
+# fewer 1H bars than this means the feed has a hole: skip the candle
+MIN_BARS = {"4H": 3, "1D": 18, "1W": 80}
+GRACE = timedelta(minutes=2)          # wait after close before confirming
+FUTURES_GRACE = timedelta(minutes=15) # free futures data is delayed
+MAX_AGE = timedelta(hours=12)        # don't send old setups
+HISTORY = Path("history.json")
+LOCAL_TZ = ZoneInfo(os.getenv("LOCAL_TZ", "Africa/Lagos"))
+NY = ZoneInfo("America/New_York")
+
+
+def to_session(index, session):
+    """Naive 'session time'. For 'ny', 17:00 New York becomes 00:00."""
+    if session == "utc":
+        return index.tz_convert("UTC").tz_localize(None)
+    return index.tz_convert(NY).tz_localize(None) + pd.Timedelta(hours=7)
+
+
+def session_to_utc(ts, session):
+    if session == "utc":
+        return ts.replace(tzinfo=timezone.utc)
+    return (ts - timedelta(hours=7)).replace(tzinfo=NY).astimezone(timezone.utc)
+
+
+def build_candles(hourly, timeframe, session, now, grace=GRACE):
+    """Turn 1H bars into CLOSED candles (grace=None: include the forming one)."""
+    rule, length = TIMEFRAMES[timeframe]
+    df = hourly.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+    df.index = to_session(df.index, session)
+    df = df.sort_index()
+    if timeframe == "1W":
+        key = df.index.normalize() - pd.to_timedelta(df.index.dayofweek, unit="D")
+    else:
+        key = df.index.floor(rule)
+    g = df.groupby(key)
+    out = pd.DataFrame({"High": g["High"].max(), "Low": g["Low"].min(),
+                        "Close": g["Close"].last(), "Bars": g.size()})
+    rows = []
+    for start, r in out.iterrows():
+        start = start.to_pydatetime()
+        end = start + length
+        if timeframe == "1W" and session == "ny":
+            end = start + timedelta(days=5)   # market shuts Friday 17:00 NY
+        close_utc = session_to_utc(end, session)
+        if grace is None or now >= close_utc + grace:
+            rows.append({"start": start, "close_utc": close_utc, "high": float(r.High),
+                         "low": float(r.Low), "close": float(r.Close), "bars": int(r.Bars)})
+    return rows
+
+
+def detect(ref, second):
+    """Return a list of confirmed CRTs (possibly both directions)."""
+    if not ref["low"] < second["close"] < ref["high"]:
+        return []
+    found = []
+    if second["low"] < ref["low"]:
+        found.append(("BULLISH", second["low"]))
+    if second["high"] > ref["high"]:
+        found.append(("BEARISH", second["high"]))
+    return found
+
+
+def message(symbol, tf, direction, sweep, ref, second, digits):
+    f = lambda x: f"{x:,.{digits}f}"
+    bull = direction == "BULLISH"
+    when = second["close_utc"]
+    return "\n".join([
+        f"{'🟢' if bull else '🔴'} {direction} CRT CONFIRMED", "",
+        f"Symbol: {symbol}", f"Timeframe: {tf}",
+        f"Direction: {direction.title()}",
+        f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
+        f"{'Swept Low' if bull else 'Swept High'}: {f(sweep)}",
+        f"Reference Candle High: {f(ref['high'])}",
+        f"Reference Candle Low: {f(ref['low'])}",
+        f"Confirmation Close: {f(second['close'])}",
+        f"Candle Closed: {when.astimezone(LOCAL_TZ):%d %b %Y %H:%M} ({LOCAL_TZ.key})",
+        f"                          {when:%d %b %Y %H:%M} UTC",
+        "Status: CONFIRMED"])
+
+
+def send(text):
+    token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    for attempt in range(3):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                              data={"chat_id": chat, "text": text}, timeout=20)
+            if r.ok:
+                return True
+            print("Telegram error:", r.status_code, r.text)
+        except requests.RequestException as e:
+            print("Telegram network error:", type(e).__name__)  # never print the URL/token
+        time.sleep(2 * (attempt + 1))
+    return False
+
+
+def fetch(ticker):
+    import yfinance as yf
+    for attempt in range(3):
+        try:
+            df = yf.Ticker(ticker).history(period="60d", interval="1h", auto_adjust=False)
+            if not df.empty:
+                return df
+        except Exception as e:
+            print(ticker, "fetch error:", e)
+        time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"no data for {ticker}")
+
+
+def record_sweep(symbol, tf, hourly, session, now, history):
+    """Stage 1: price crossed the last candle's high/low. Recorded, never sent."""
+    every = build_candles(hourly, tf, session, now, grace=None)
+    if len(every) < 2 or now >= every[-1]["close_utc"]:
+        return
+    ref, live = every[-2], every[-1]
+    if ref["bars"] < MIN_BARS[tf]:
+        return
+    for side, hit, price in (("LOW", live["low"] < ref["low"], live["low"]),
+                             ("HIGH", live["high"] > ref["high"], live["high"])):
+        key = f"SWEEP|{symbol}|{tf}|{side}|{ref['start'].isoformat()}"
+        if hit and key not in history:
+            history[key] = {"seen_utc": now.isoformat(), "price": price}
+            HISTORY.write_text(json.dumps(history, indent=1))
+            print("Liquidity sweep detected (not confirmed):", symbol, tf, side, price)
+
+
+def scan(now, history, fetcher=fetch, sender=send):
+    failed = []
+    for symbol, (ticker, digits, session) in SYMBOLS.items():
+        try:
+            hourly = fetcher(ticker)
+            for tf in TIMEFRAMES:
+                grace = FUTURES_GRACE if ticker.endswith("=F") else GRACE
+                record_sweep(symbol, tf, hourly, session, now, history)
+                candles = build_candles(hourly, tf, session, now, grace)
+                if len(candles) < 2:
+                    continue
+                ref, second = candles[-2], candles[-1]
+                if now - second["close_utc"] > MAX_AGE:
+                    continue
+                if min(ref["bars"], second["bars"]) < MIN_BARS[tf]:
+                    print(symbol, tf, "skipped: incomplete data")
+                    continue
+                for direction, sweep in detect(ref, second):
+                    key = f"{symbol}|{tf}|{direction}|{ref['start'].isoformat()}"
+                    if key in history:
+                        continue
+                    if sender(message(symbol, tf, direction, sweep, ref, second, digits)):
+                        history[key] = {"sent_utc": now.isoformat(), "sweep": sweep,
+                                        "close": second["close"], "ref_high": ref["high"],
+                                        "ref_low": ref["low"]}
+                        HISTORY.write_text(json.dumps(history, indent=1))
+        except Exception as e:
+            print(symbol, "failed:", e)
+            failed.append(symbol)
+    return failed
+
+
+def sleep_until(target):
+    seconds = (target - datetime.now(timezone.utc)).total_seconds()
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+def main():
+    if os.getenv("SEND_TEST") == "true":
+        sys.exit(0 if send("✅ CRT Spotter is connected.") else 1)
+    history = json.loads(HISTORY.read_text()) if HISTORY.exists() else {}
+    # Started at :55. A daily/weekly close coming up: check now. Else wait to :58.
+    now = datetime.now(timezone.utc)
+    close = (now + timedelta(minutes=10)).replace(minute=0, second=0, microsecond=0)
+    if close > now:
+        new_york = close.astimezone(NY)
+        big_close = close.hour == 0 or new_york.hour == 17
+        if not big_close:
+            sleep_until(close - timedelta(minutes=2))
+    failed = scan(datetime.now(timezone.utc), history)
+    if close > now:
+        four_hour = close.hour % 4 == 0 or close.astimezone(NY).hour % 4 == 1
+        if four_hour:   # a 4H/daily/weekly candle closes: confirm after it does
+            for wait in (GRACE, FUTURES_GRACE):
+                sleep_until(close + wait + timedelta(seconds=30))
+                failed = scan(datetime.now(timezone.utc), history)
+    if not HISTORY.exists():
+        HISTORY.write_text("{}")
+    print(f"Scan done. Failed symbols: {failed or 'none'}")
+    if len(failed) == len(SYMBOLS):
+        send("⚠️ CRT Spotter: could not get data for any symbol.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
