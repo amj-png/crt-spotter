@@ -116,11 +116,7 @@ def send(text):
 
 
 # Yahoo ticker -> Deriv symbol. Anything missing or failing uses Yahoo.
-DERIV = {"EURUSD=X": "frxEURUSD", "GBPUSD=X": "frxGBPUSD", "JPY=X": "frxUSDJPY",
-         "GBPJPY=X": "frxGBPJPY", "AUDUSD=X": "frxAUDUSD", "NZDUSD=X": "frxNZDUSD",
-         "CHF=X": "frxUSDCHF", "GC=F": "frxXAUUSD", "BTC-USD": "cryBTCUSD",
-         "ETH-USD": "cryETHUSD", "NQ=F": "OTC_NDX", "NIY=F": "OTC_N225",
-         "YM=F": "OTC_DJI"}
+DERIV = {         "ETH-USD": "cryETHUSD", "NIY=F": "OTC_N225"}}
 DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
 
