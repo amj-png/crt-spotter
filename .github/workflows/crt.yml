@@ -1,0 +1,37 @@
+name: CRT Spotter
+on:
+  schedule:
+    - cron: "37 * * * *"   # backup if the timer service misses
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: "Only send a test message"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: crt-spotter
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python bot.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ inputs.send_test }}
+      - name: Save alert history
+        if: always()
+        run: |
+          [ -f history.json ] || exit 0
+          git config user.name "crt-bot"
+          git config user.email "crt-bot@users.noreply.github.com"
+          git add history.json
+          git diff --cached --quiet || (git commit -m "Update alert history" && git pull --rebase && git push)
