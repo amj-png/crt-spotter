@@ -83,20 +83,12 @@ def detect(ref, second):
 
 
 def message(symbol, tf, direction, sweep, ref, second, digits):
-    f = lambda x: f"{x:,.{digits}f}"
     bull = direction == "BULLISH"
-    when = second["close_utc"]
     return "\n".join([
         f"{'🟢' if bull else '🔴'} {direction} CRT CONFIRMED", "",
         f"Symbol: {symbol}", f"Timeframe: {tf}",
         f"Direction: {direction.title()}",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
-        f"{'Swept Low' if bull else 'Swept High'}: {f(sweep)}",
-        f"Reference Candle High: {f(ref['high'])}",
-        f"Reference Candle Low: {f(ref['low'])}",
-        f"Confirmation Close: {f(second['close'])}",
-        f"Candle Closed: {when.astimezone(LOCAL_TZ):%d %b %Y %H:%M} ({LOCAL_TZ.key})",
-        f"                          {when:%d %b %Y %H:%M} UTC",
         "Status: CONFIRMED"])
 
 
