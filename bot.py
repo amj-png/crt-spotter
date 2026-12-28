@@ -50,7 +50,7 @@ def build_candles(hourly, timeframe, session, now, grace=GRACE):
     df.index = to_session(df.index, session)
     df = df.sort_index()
     if timeframe == "1W":
-        key = df.index.normalize() - pd.to_timedelta(df.index.dayofweek, unit="D")
+        key = df.index.normalize() - pd.to_timedelta(df.index.day_of_week, unit="D")
     else:
         key = df.index.floor(rule)
     g = df.groupby(key)
