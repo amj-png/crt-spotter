@@ -13,6 +13,9 @@ SYMBOLS = {
     "USD/JPY": ("JPY=X", 3, "ny"),    "GBP/JPY": ("GBPJPY=X", 3, "ny"),
     "AUD/USD": ("AUDUSD=X", 5, "ny"), "NZD/USD": ("NZDUSD=X", 5, "ny"),
     "USD/CHF": ("CHF=X", 5, "ny"),
+    "USD/CAD": ("CAD=X", 5, "ny"),    "EUR/JPY": ("EURJPY=X", 3, "ny"),
+    "EUR/GBP": ("EURGBP=X", 5, "ny"), "AUD/JPY": ("AUDJPY=X", 3, "ny"),
+    "GBP/AUD": ("GBPAUD=X", 5, "ny"), "NZD/CHF": ("NZDCHF=X", 5, "ny"),
     "XAU/USD": ("GC=F", 2, "ny"),      # COMEX gold futures, not spot
     "BTC/USD": ("BTC-USD", 2, "utc"), "ETH/USD": ("ETH-USD", 2, "utc"),
     "NASDAQ": ("NQ=F", 2, "ny"),      "JP225": ("NIY=F", 0, "ny"),
@@ -28,6 +31,7 @@ FUTURES_GRACE = timedelta(minutes=15) # free futures data is delayed
 MAX_AGE = timedelta(hours=12)        # don't send old setups
 MAX_REACH = 0.60      # candle 2 must not reach this far across candle 1
 LOOKBACK = 50         # candles searched for key levels
+RECENT = 10           # "previous" high/low is this recent; "old" is further back
 HISTORY = Path("history.json")
 LOCAL_TZ = ZoneInfo(os.getenv("LOCAL_TZ", "Africa/Lagos"))
 NY = ZoneInfo("America/New_York")
@@ -136,12 +140,15 @@ def key_levels(candles, direction):
             if body - c["low"] >= 0.5 * (c["high"] - c["low"]):
                 if not closed_below(i + 1, c["low"]) and tapped(c["low"], body):
                     zones.add("Rejection Block")
-            older = i < n - 2                        # untouched older swing
+            older = i < n - 1 - RECENT               # untouched older swing
             if older and all(x["low"] > c["low"] for x in past[i + 1:]):
                 if two["low"] <= c["low"]:
                     zones.add("Old " + side)
-    if n >= 2 and two["low"] <= past[-2]["low"]:     # candle before candle 1
-        zones.add("Previous " + side)
+    # candle 2 also sweeps another recent candle (not candle 1) and closes back
+    for i in range(max(0, n - 1 - RECENT), n - 1):
+        low = past[i]["low"]
+        if two["low"] < low < two["close"] and all(x["low"] >= low for x in past[i + 1:]):
+            zones.add("Previous " + side)
     for name in ("FVG", "IFVG", "OB", "BB", "Rejection Block",
                  "Old " + side, "Previous " + side):
         if name in zones:
@@ -149,12 +156,30 @@ def key_levels(candles, direction):
     return found
 
 
-def message(symbol, tf, direction, levels):
+def trend(candles):
+    """Compare the last two swing highs and lows before candle 2."""
+    past = candles[:-1][-LOOKBACK:]
+    highs, lows = [], []
+    for a, c, d in zip(past, past[1:], past[2:]):
+        if c["high"] > a["high"] and c["high"] > d["high"]:
+            highs.append(c["high"])
+        if c["low"] < a["low"] and c["low"] < d["low"]:
+            lows.append(c["low"])
+    if len(highs) < 2 or len(lows) < 2:
+        return "Sideways"
+    if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+        return "Upward"
+    if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+        return "Downward"
+    return "Sideways"
+
+
+def message(symbol, tf, direction, levels, market_trend):
     bull = direction == "BULLISH"
     return "\n".join([
-        f"{'🟢' if bull else '🔴'} {direction} CRT CONFIRMED", "",
+        f"{'🟢' if bull else '🔴'} {symbol} {direction} CRT", "",
         f"Symbol: {symbol}", f"Timeframe: {tf}",
-        f"Direction: {direction.title()}",
+        f"Direction: {direction.title()}.   Trend: {market_trend}",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
         f"Key Level: {'YES (' + ', '.join(levels) + ')' if levels else 'NO'}",
         "Status: CONFIRMED"])
@@ -176,7 +201,9 @@ def send(text):
 
 
 # Yahoo ticker -> Deriv symbol. Anything missing or failing uses Yahoo.
-DERIV = {"EURUSD=X": "frxEURUSD", "GBPUSD=X": "frxGBPUSD", "JPY=X": "frxUSDJPY",
+DERIV = {"CAD=X": "frxUSDCAD", "EURJPY=X": "frxEURJPY", "EURGBP=X": "frxEURGBP",
+         "AUDJPY=X": "frxAUDJPY", "GBPAUD=X": "frxGBPAUD", "NZDCHF=X": "frxNZDCHF",
+         "EURUSD=X": "frxEURUSD", "GBPUSD=X": "frxGBPUSD", "JPY=X": "frxUSDJPY",
          "GBPJPY=X": "frxGBPJPY", "AUDUSD=X": "frxAUDUSD", "NZDUSD=X": "frxNZDUSD",
          "CHF=X": "frxUSDCHF", "GC=F": "frxXAUUSD", "BTC-USD": "cryBTCUSD",
          "ETH-USD": "cryETHUSD", "NIY=F": "OTC_N225"}
@@ -266,7 +293,8 @@ def scan(now, history, fetcher=fetch, sender=send):
                     if key in history:
                         continue
                     if sender(message(symbol, tf, direction,
-                                      key_levels(candles, direction))):
+                                      key_levels(candles, direction),
+                                      trend(candles))):
                         history[key] = {"sent_utc": now.isoformat(), "sweep": sweep,
                                         "close": second["close"], "ref_high": ref["high"],
                                         "ref_low": ref["low"]}
