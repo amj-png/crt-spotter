@@ -26,6 +26,8 @@ GRACE = timedelta(seconds=5)          # Deriv (live data)
 YAHOO_GRACE = timedelta(minutes=2)    # fallback feed
 FUTURES_GRACE = timedelta(minutes=15) # free futures data is delayed
 MAX_AGE = timedelta(hours=12)        # don't send old setups
+MAX_REACH = 0.60      # candle 2 must not reach this far across candle 1
+LOOKBACK = 50         # candles searched for key levels
 HISTORY = Path("history.json")
 LOCAL_TZ = ZoneInfo(os.getenv("LOCAL_TZ", "Africa/Lagos"))
 NY = ZoneInfo("America/New_York")
@@ -55,7 +57,7 @@ def build_candles(hourly, timeframe, session, now, grace=GRACE):
     else:
         key = df.index.floor(rule)
     g = df.groupby(key)
-    out = pd.DataFrame({"High": g["High"].max(), "Low": g["Low"].min(),
+    out = pd.DataFrame({"Open": g["Open"].first(), "High": g["High"].max(), "Low": g["Low"].min(),
                         "Close": g["Close"].last(), "Bars": g.size()})
     rows = []
     for start, r in out.iterrows():
@@ -66,29 +68,95 @@ def build_candles(hourly, timeframe, session, now, grace=GRACE):
         close_utc = session_to_utc(end, session)
         if grace is None or now >= close_utc + grace:
             rows.append({"start": start, "close_utc": close_utc, "high": float(r.High),
-                         "low": float(r.Low), "close": float(r.Close), "bars": int(r.Bars)})
+                         "low": float(r.Low), "open": float(r.Open), "close": float(r.Close), "bars": int(r.Bars)})
     return rows
 
 
 def detect(ref, second):
-    """Return a list of confirmed CRTs (possibly both directions)."""
+    """One side swept only, close back inside, and under MAX_REACH of candle 1."""
     if not ref["low"] < second["close"] < ref["high"]:
         return []
-    found = []
-    if second["low"] < ref["low"]:
-        found.append(("BULLISH", second["low"]))
-    if second["high"] > ref["high"]:
-        found.append(("BEARISH", second["high"]))
+    swept_low = second["low"] < ref["low"]
+    swept_high = second["high"] > ref["high"]
+    if swept_low == swept_high:          # neither side, or both sides
+        return []
+    reach = MAX_REACH * (ref["high"] - ref["low"])
+    if swept_low and second["high"] < ref["low"] + reach:
+        return [("BULLISH", second["low"])]
+    if swept_high and second["low"] > ref["high"] - reach:
+        return [("BEARISH", second["high"])]
+    return []
+
+
+def key_levels(candles, direction):
+    """Which levels did candle 2 (candles[-1]) react from?"""
+    if direction == "BEARISH":           # mirror prices, reuse the bullish rules
+        candles = [{"open": -c["open"], "high": -c["low"], "low": -c["high"],
+                    "close": -c["close"]} for c in candles]
+    two = candles[-1]
+    past = candles[:-1][-LOOKBACK:]      # ends with candle 1
+    n, found = len(past), []
+    side = "Low" if direction == "BULLISH" else "High"
+
+    def tapped(bottom, top):
+        return two["low"] <= top and two["close"] >= bottom
+
+    def closed_below(start, price):
+        return any(c["close"] < price for c in past[start:])
+
+    def closed_above(start, price):
+        return next((j for j in range(start, n) if past[j]["close"] > price), None)
+
+    zones = set()
+    for i in range(n):
+        c = past[i]
+        if i >= 2:
+            first = past[i - 2]
+            if c["low"] > first["high"] and not closed_below(i + 1, first["high"]):
+                if tapped(first["high"], c["low"]):
+                    zones.add("FVG")
+            if c["high"] < first["low"]:             # bearish gap, later broken
+                j = closed_above(i + 1, first["low"])
+                if j is not None and not closed_below(j + 1, c["high"]):
+                    if tapped(c["high"], first["low"]):
+                        zones.add("IFVG")
+        if i + 1 >= n:
+            continue
+        nxt = past[i + 1:i + 4]
+        if c["close"] < c["open"] and any(x["close"] > c["high"] for x in nxt):
+            if not closed_below(i + 1, c["low"]) and tapped(c["low"], c["high"]):
+                zones.add("OB")
+        if c["close"] > c["open"] and any(x["close"] < c["low"] for x in nxt):
+            j = closed_above(i + 1, c["high"])       # failed bearish OB = breaker
+            if j is not None and not closed_below(j + 1, c["low"]):
+                if tapped(c["low"], c["high"]):
+                    zones.add("BB")
+        if i >= 1 and c["low"] < past[i - 1]["low"] and c["low"] < past[i + 1]["low"]:
+            body = min(c["open"], c["close"])
+            if body - c["low"] >= 0.5 * (c["high"] - c["low"]):
+                if not closed_below(i + 1, c["low"]) and tapped(c["low"], body):
+                    zones.add("Rejection Block")
+            older = i < n - 2                        # untouched older swing
+            if older and all(x["low"] > c["low"] for x in past[i + 1:]):
+                if two["low"] <= c["low"]:
+                    zones.add("Old " + side)
+    if n >= 2 and two["low"] <= past[-2]["low"]:     # candle before candle 1
+        zones.add("Previous " + side)
+    for name in ("FVG", "IFVG", "OB", "BB", "Rejection Block",
+                 "Old " + side, "Previous " + side):
+        if name in zones:
+            found.append(name)
     return found
 
 
-def message(symbol, tf, direction, sweep, ref, second, digits):
+def message(symbol, tf, direction, levels):
     bull = direction == "BULLISH"
     return "\n".join([
         f"{'🟢' if bull else '🔴'} {direction} CRT CONFIRMED", "",
         f"Symbol: {symbol}", f"Timeframe: {tf}",
         f"Direction: {direction.title()}",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
+        f"Key Level: {'YES (' + ', '.join(levels) + ')' if levels else 'NO'}",
         "Status: CONFIRMED"])
 
 
@@ -119,7 +187,7 @@ def fetch_deriv(symbol):
     from websocket import create_connection
     ws = create_connection(DERIV_URL, timeout=20)
     try:
-        ws.send(json.dumps({"ticks_history": symbol, "end": "latest", "count": 1500,
+        ws.send(json.dumps({"ticks_history": symbol, "end": "latest", "count": 5000,
                             "style": "candles", "granularity": 3600,
                             "adjust_start_time": 1}))
         reply = json.loads(ws.recv())
@@ -150,7 +218,7 @@ def fetch_yahoo(ticker):
     import yfinance as yf
     for attempt in range(3):
         try:
-            df = yf.Ticker(ticker).history(period="60d", interval="1h", auto_adjust=False)
+            df = yf.Ticker(ticker).history(period="1y", interval="1h", auto_adjust=False)
             if not df.empty:
                 return df
         except Exception as e:
@@ -197,7 +265,8 @@ def scan(now, history, fetcher=fetch, sender=send):
                     key = f"{symbol}|{tf}|{direction}|{ref['start'].isoformat()}"
                     if key in history:
                         continue
-                    if sender(message(symbol, tf, direction, sweep, ref, second, digits)):
+                    if sender(message(symbol, tf, direction,
+                                      key_levels(candles, direction))):
                         history[key] = {"sent_utc": now.isoformat(), "sweep": sweep,
                                         "close": second["close"], "ref_high": ref["high"],
                                         "ref_low": ref["low"]}
