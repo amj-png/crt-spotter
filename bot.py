@@ -111,9 +111,6 @@ def key_levels(candles, direction):
     def closed_below(start, price):
         return any(c["close"] < price for c in past[start:])
 
-    def closed_above(start, price):
-        return next((j for j in range(start, n) if past[j]["close"] > price), None)
-
     zones = set()
     for i in range(n):
         c = past[i]
@@ -122,45 +119,41 @@ def key_levels(candles, direction):
             if c["low"] > first["high"] and not closed_below(i + 1, first["high"]):
                 if tapped(first["high"], c["low"]):
                     zones.add("FVG")
-            if c["high"] < first["low"]:             # bearish gap, later broken
-                j = closed_above(i + 1, first["low"])
-                if j is not None and not closed_below(j + 1, c["high"]):
-                    if tapped(c["high"], first["low"]):
-                        zones.add("IFVG")
         if i + 1 >= n:
             continue
         nxt = past[i + 1:i + 4]
         if c["close"] < c["open"] and any(x["close"] > c["high"] for x in nxt):
             if not closed_below(i + 1, c["low"]) and tapped(c["low"], c["high"]):
                 zones.add("OB")
-        if c["close"] > c["open"] and any(x["close"] < c["low"] for x in nxt):
-            j = closed_above(i + 1, c["high"])       # failed bearish OB = breaker
-            if j is not None and not closed_below(j + 1, c["low"]):
-                if tapped(c["low"], c["high"]):
-                    zones.add("BB")
         if i >= 1 and c["low"] < past[i - 1]["low"] and c["low"] < past[i + 1]["low"]:
-            body = min(c["open"], c["close"])
-            if body - c["low"] >= 0.5 * (c["high"] - c["low"]):
-                if not closed_below(i + 1, c["low"]) and tapped(c["low"], body):
-                    zones.add("Rejection Block")
             older = i < n - 1 - RECENT               # untouched older swing
             if older and all(x["low"] > c["low"] for x in past[i + 1:]):
                 if two["low"] <= c["low"]:
                     zones.add("Old " + side)
+    # V shape (bullish) / A shape (bearish): sharp move in, sharp move out
+    size = sum(c["high"] - c["low"] for c in past) / n if n else 0
+    for i in range(3, n - 3):
+        tip = past[i]["low"]
+        before, after = past[i - 3:i], past[i + 1:i + 4]
+        if (all(x["low"] > tip for x in before + after)
+                and max(x["high"] for x in before) - tip >= 2 * size
+                and max(x["high"] for x in after) - tip >= 2 * size
+                and all(x["low"] > tip for x in past[i + 1:])
+                and two["low"] <= tip < two["close"]):
+            zones.add("V Shape" if direction == "BULLISH" else "A Shape")
     # candle 2 also sweeps another recent candle (not candle 1) and closes back
     for i in range(max(0, n - 1 - RECENT), n - 1):
         low = past[i]["low"]
         if two["low"] < low < two["close"] and all(x["low"] >= low for x in past[i + 1:]):
             zones.add("Previous " + side)
-    for name in ("FVG", "IFVG", "OB", "BB", "Rejection Block",
+    for name in ("FVG", "OB", "V Shape", "A Shape",
                  "Old " + side, "Previous " + side):
         if name in zones:
             found.append(name)
     return found
 
 
-# ---- market trend: structure on 1W, 1D, 4H, 1H plus liquidity and momentum ----
-WEIGHTS = {"1W": 20, "1D": 25, "4H": 25, "1H": 10}   # + liquidity 10, momentum 10
+# ---- trend: 4H sets the bias, 1H confirms it ----
 
 
 def closed_candles(hourly, tf, session, now):
@@ -196,86 +189,30 @@ def structure(candles):
     return "NEUTRAL" if broke_up or broke_down else "RANGING"
 
 
-def liquidity(h4, daily, weekly):
-    """A recent sweep of the previous day/week high or low that was rejected."""
-    for c in reversed(h4[-6:]):
-        for levels in (weekly, daily):
-            done = [x for x in levels if x["close_utc"] < c["close_utc"]]
-            if not done:
-                continue
-            prev = done[-1]
-            if c["low"] < prev["low"] < c["close"]:
-                return "BULLISH"
-            if c["high"] > prev["high"] > c["close"]:
-                return "BEARISH"
-    return None
-
-
-def momentum(candles):
-    """Recent displacement (body > 1.5 ATR), else EMA 20/50 and RSI 14 agreeing."""
-    if len(candles) < 51:
-        return None
-    df = pd.DataFrame(candles)
-    prev = df.close.shift()
-    ranges = pd.concat([df.high - df.low, (df.high - prev).abs(), (df.low - prev).abs()], axis=1)
-    atr = ranges.max(axis=1).rolling(14).mean().shift()
-    body = df.close - df.open
-    big = body[(body.abs() > 1.5 * atr)].loc[len(df) - 5:]
-    if len(big):
-        return "BULLISH" if big.iloc[-1] > 0 else "BEARISH"
-    fast = df.close.ewm(span=20).mean().iloc[-1]
-    slow = df.close.ewm(span=50).mean().iloc[-1]
-    move = df.close.diff().tail(14)
-    gain, loss = move.clip(lower=0).sum(), -move.clip(upper=0).sum()
-    rsi = 100 * gain / (gain + loss) if gain + loss else 50
-    if fast > slow and rsi > 55:
-        return "BULLISH"
-    if fast < slow and rsi < 45:
-        return "BEARISH"
-    return None
-
-
-def classify(frames, sweep=None, push=None):
-    score = {"BULLISH": 0, "BEARISH": 0}
-    for tf, way in frames.items():
-        if way in score:
-            score[way] += WEIGHTS[tf]
-    structural = {w: sum(WEIGHTS[t] for t in ("1W", "1D", "4H") if frames[t] == w)
-                  for w in score}
-    for way in (sweep, push):
-        if way:
-            score[way] += 10
-    best = max(score, key=score.get)
-    other = "BEARISH" if best == "BULLISH" else "BULLISH"
-    higher_against = frames["1W"] == other and frames["1D"] == other
-    if (score[best] >= 50 and score[best] - score[other] >= 15
-            and structural[best] >= 45 and not higher_against):
-        strength = "Strong" if score[best] >= 80 else "Moderate" if score[best] >= 65 else "Weak"
-        return f"{best.title()} ({strength})"
-    if sum(frames[t] == "UNCERTAIN" for t in ("1W", "1D", "4H")) >= 2:
-        return "Uncertain"
-    if frames["1D"] == "RANGING" and frames["4H"] == "RANGING":
-        return "Ranging"
-    return "Neutral"
-
-
 def market_trend(hourly, session, now):
-    data = {tf: closed_candles(hourly, tf, session, now) for tf in WEIGHTS}
-    frames = {tf: structure(c) for tf, c in data.items()}
-    print("Trend detail:", frames)
-    return classify(frames, liquidity(data["4H"], data["1D"], data["1W"]),
-                    momentum(data["4H"]))
+    four = structure(closed_candles(hourly, "4H", session, now))
+    one = structure(closed_candles(hourly, "1H", session, now))
+    bias = {"BULLISH": "Upward", "BEARISH": "Downward"}.get(four, "Sideways")
+    print("Trend detail: 4H", four, "| 1H", one)
+    if bias == "Sideways":
+        return bias
+    if one == four:
+        return f"{bias} (1H confirms)"
+    if one in ("BULLISH", "BEARISH"):
+        return f"{bias} (1H pullback)"     # the 4H bias does not change
+    return f"{bias} (1H unclear)"
 
 
 def message(symbol, tf, direction, levels, market_trend):
     bull = direction == "BULLISH"
     return "\n".join([
         f"<b>{'🟢' if bull else '🔴'} {symbol} {direction} CRT</b>", "",
-        f"Symbol: {symbol}", f"Timeframe: {tf}",
-        f"Direction: {direction.title()}.   Trend: {market_trend}",
+        f"Symbol: {symbol}", f"Timeframe: {tf}", "",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
+        f"Direction: {direction.title()}.   Trend: {market_trend}", "",
         f"Key Level: {'YES (' + ', '.join(levels) + ')' if levels else 'NO'}",
-        "Status: CONFIRMED"])
+        "Status: CONFIRMED", "",
+        "Trade at your own risk. This is not financial advice."])
 
 
 def send(text):
@@ -321,7 +258,25 @@ def fetch_deriv(symbol):
                               "close": "Close"})[["Open", "High", "Low", "Close"]].astype(float)
 
 
+def complete(df, now):
+    """Are Deriv's latest 4H and daily candles free of holes?"""
+    for tf in ("4H", "1D"):
+        last = build_candles(df, tf, "ny", now, GRACE)[-2:]
+        if len(last) < 2 or min(c["bars"] for c in last) < MIN_BARS[tf]:
+            return False
+    return now - df.index[-1] < timedelta(hours=2)
+
+
 def fetch(ticker):
+    if ticker == "NQ=F":
+        try:
+            df = fetch_deriv("OTC_NDX")
+            if complete(df, datetime.now(timezone.utc)):
+                df.attrs["grace"] = GRACE
+                return df
+            print("NASDAQ: Deriv data incomplete, using Yahoo")
+        except Exception as e:
+            print("OTC_NDX Deriv failed, using Yahoo:", e)
     if ticker in DERIV:
         try:
             df = fetch_deriv(DERIV[ticker])
@@ -411,9 +366,11 @@ def scan(now, history, fetcher=fetch, sender=send):
 EARLY = {"NASDAQ": "OTC_NDX", "JP225": "OTC_N225", "DOW JONES": "OTC_DJI"}
 
 
-def early_warnings(now, history, fetcher=None, sender=send):
+def early_warnings(now, history, fetcher=None, sender=send, stage=5):
     fetcher = fetcher or fetch_deriv
     for symbol, code in EARLY.items():
+        if stage == 10 and symbol != "NASDAQ":
+            continue
         session = SYMBOLS[symbol][2]
         try:
             hourly = fetcher(code)
@@ -426,22 +383,23 @@ def early_warnings(now, history, fetcher=None, sender=send):
                     continue
                 ref, live = candles[-2], candles[-1]
                 left = live["close_utc"] - now
-                if not timedelta(0) < left <= timedelta(minutes=6):
+                if not timedelta(0) < left <= timedelta(minutes=stage + 1):
                     continue
                 if min(ref["bars"], live["bars"] + 1) < MIN_BARS[tf]:
                     print(symbol, tf, "no early warning: incomplete data")
                     continue
                 for direction, _ in detect(ref, live):
                     key = f"EARLY|{symbol}|{tf}|{direction}|{ref['start'].isoformat()}"
-                    if key in history:
+                    sent = f"{stage}MIN|{key}"
+                    if sent in history:
                         continue
                     text = message(symbol, tf, direction, key_levels(candles, direction),
                                    market_trend(hourly, session, now))
-                    text = text.replace(" CRT</b>", " CRT, NOT CONFIRMED</b>").replace(
+                    text = text.replace(" CRT</b>", " CRT, IN PROGRESS</b>").replace(
                         "Status: CONFIRMED",
-                        f"Status: NOT CONFIRMED, closes in about {round(left.seconds / 60)} min")
+                        f"Status: IN PROGRESS, closes in about {round(left.seconds / 60)} min")
                     if sender(text):
-                        history[key] = {"sent_utc": now.isoformat()}
+                        history[key] = history[sent] = {"sent_utc": now.isoformat()}
                         HISTORY.write_text(json.dumps(history, indent=1))
         except Exception as e:
             print(symbol, "early warning failed:", e)
@@ -457,11 +415,14 @@ def main():
     if os.getenv("SEND_TEST") == "true":
         sys.exit(0 if send("✅ CRT Spotter is connected.") else 1)
     history = json.loads(HISTORY.read_text()) if HISTORY.exists() else {}
-    # Started at :55. A daily/weekly close coming up: check now. Else wait to :58.
+    # Started at :49. A daily/weekly close coming up: check now. Else wait to :58.
     now = datetime.now(timezone.utc)
-    close = (now + timedelta(minutes=10)).replace(minute=0, second=0, microsecond=0)
+    close = (now + timedelta(minutes=15)).replace(minute=0, second=0, microsecond=0)
     if close > now:
         new_york = close.astimezone(NY)
+        if datetime.now(timezone.utc) < close - timedelta(minutes=7):
+            sleep_until(close - timedelta(minutes=10))
+            early_warnings(datetime.now(timezone.utc), history, stage=10)
         sleep_until(close - timedelta(minutes=5))
         early_warnings(datetime.now(timezone.utc), history)
         big_close = close.hour == 0 or new_york.hour == 17
