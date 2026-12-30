@@ -177,7 +177,7 @@ def trend(candles):
 def message(symbol, tf, direction, levels, market_trend):
     bull = direction == "BULLISH"
     return "\n".join([
-        f"{'🟢' if bull else '🔴'} {symbol} {direction} CRT", "",
+        f"<b>{'🟢' if bull else '🔴'} {symbol} {direction} CRT</b>", "",
         f"Symbol: {symbol}", f"Timeframe: {tf}",
         f"Direction: {direction.title()}.   Trend: {market_trend}",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
@@ -190,7 +190,7 @@ def send(text):
     for attempt in range(3):
         try:
             r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                              data={"chat_id": chat, "text": text}, timeout=20)
+                              data={"chat_id": chat, "text": text, "parse_mode": "HTML"}, timeout=20)
             if r.ok:
                 return True
             print("Telegram error:", r.status_code, r.text)
@@ -288,7 +288,16 @@ def scan(now, history, fetcher=fetch, sender=send):
                 if min(ref["bars"], second["bars"]) < MIN_BARS[tf]:
                     print(symbol, tf, "skipped: incomplete data")
                     continue
-                for direction, sweep in detect(ref, second):
+                confirmed = detect(ref, second)
+                for way in ("BULLISH", "BEARISH"):
+                    early = f"EARLY|{symbol}|{tf}|{way}|{ref['start'].isoformat()}"
+                    if (early in history and not history[early].get("resolved")
+                            and way not in [d for d, _ in confirmed]):
+                        if sender(f"<b>❌ {symbol} {way} CRT FAILED</b>\n\nTimeframe: {tf}\n"
+                                  "Status: NOT CONFIRMED at candle close"):
+                            history[early]["resolved"] = True
+                            HISTORY.write_text(json.dumps(history, indent=1))
+                for direction, sweep in confirmed:
                     key = f"{symbol}|{tf}|{direction}|{ref['start'].isoformat()}"
                     if key in history:
                         continue
@@ -303,6 +312,46 @@ def scan(now, history, fetcher=fetch, sender=send):
             print(symbol, "failed:", e)
             failed.append(symbol)
     return failed
+
+
+# live feed for the 5-minute warning (indices only)
+EARLY = {"NASDAQ": "OTC_NDX", "JP225": "OTC_N225", "DOW JONES": "OTC_DJI"}
+
+
+def early_warnings(now, history, fetcher=None, sender=send):
+    fetcher = fetcher or fetch_deriv
+    for symbol, code in EARLY.items():
+        session = SYMBOLS[symbol][2]
+        try:
+            hourly = fetcher(code)
+            if now - hourly.index[-1] > timedelta(minutes=70):
+                print(symbol, "no live data: no early warning")
+                continue
+            for tf in TIMEFRAMES:
+                candles = build_candles(hourly, tf, session, now, grace=None)
+                if len(candles) < 2:
+                    continue
+                ref, live = candles[-2], candles[-1]
+                left = live["close_utc"] - now
+                if not timedelta(0) < left <= timedelta(minutes=6):
+                    continue
+                if min(ref["bars"], live["bars"] + 1) < MIN_BARS[tf]:
+                    print(symbol, tf, "no early warning: incomplete data")
+                    continue
+                for direction, _ in detect(ref, live):
+                    key = f"EARLY|{symbol}|{tf}|{direction}|{ref['start'].isoformat()}"
+                    if key in history:
+                        continue
+                    text = message(symbol, tf, direction, key_levels(candles, direction),
+                                   trend(candles))
+                    text = text.replace(" CRT</b>", " CRT, NOT CONFIRMED</b>").replace(
+                        "Status: CONFIRMED",
+                        f"Status: NOT CONFIRMED, closes in about {round(left.seconds / 60)} min")
+                    if sender(text):
+                        history[key] = {"sent_utc": now.isoformat()}
+                        HISTORY.write_text(json.dumps(history, indent=1))
+        except Exception as e:
+            print(symbol, "early warning failed:", e)
 
 
 def sleep_until(target):
@@ -320,6 +369,8 @@ def main():
     close = (now + timedelta(minutes=10)).replace(minute=0, second=0, microsecond=0)
     if close > now:
         new_york = close.astimezone(NY)
+        sleep_until(close - timedelta(minutes=5))
+        early_warnings(datetime.now(timezone.utc), history)
         big_close = close.hour == 0 or new_york.hour == 17
         if not big_close:
             sleep_until(close - timedelta(minutes=2))
