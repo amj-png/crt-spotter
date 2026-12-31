@@ -153,66 +153,16 @@ def key_levels(candles, direction):
     return found
 
 
-# ---- trend: 4H sets the bias, 1H confirms it ----
-
-
-def closed_candles(hourly, tf, session, now):
-    if tf != "1H":
-        return [c for c in build_candles(hourly, tf, session, now, grace=None)
-                if c["close_utc"] <= now]
-    df = hourly.dropna(subset=["Open", "High", "Low", "Close"]).sort_index()
-    df = df[df.index + pd.Timedelta(hours=1) <= now].tail(300)
-    return [{"open": float(o), "high": float(h), "low": float(l), "close": float(c)}
-            for o, h, l, c in zip(df.Open, df.High, df.Low, df.Close)]
-
-
-def structure(candles):
-    """BULLISH (HH+HL), BEARISH (LH+LL), NEUTRAL, RANGING or UNCERTAIN."""
-    cs, highs, lows = candles[-120:], [], []
-    for i in range(2, len(cs) - 2):             # swing: 2 candles on each side
-        near = cs[i - 2:i] + cs[i + 1:i + 3]
-        if cs[i]["high"] > max(x["high"] for x in near):
-            highs.append((i, cs[i]["high"]))
-        if cs[i]["low"] < min(x["low"] for x in near):
-            lows.append((i, cs[i]["low"]))
-    if len(highs) < 2 or len(lows) < 2:
-        return "UNCERTAIN"
-    up = highs[-1][1] > highs[-2][1] and lows[-1][1] > lows[-2][1]
-    down = highs[-1][1] < highs[-2][1] and lows[-1][1] < lows[-2][1]
-    # breaks count only on a candle CLOSE, never a wick
-    broke_up = any(c["close"] > highs[-1][1] for c in cs[highs[-1][0] + 1:])
-    broke_down = any(c["close"] < lows[-1][1] for c in cs[lows[-1][0] + 1:])
-    if up:
-        return "NEUTRAL" if broke_down else "BULLISH"    # CHoCH: not yet a reversal
-    if down:
-        return "NEUTRAL" if broke_up else "BEARISH"
-    return "NEUTRAL" if broke_up or broke_down else "RANGING"
-
-
-def market_trend(hourly, session, now):
-    four = structure(closed_candles(hourly, "4H", session, now))
-    one = structure(closed_candles(hourly, "1H", session, now))
-    bias = {"BULLISH": "Upward", "BEARISH": "Downward"}.get(four, "Sideways")
-    print("Trend detail: 4H", four, "| 1H", one)
-    if bias == "Sideways":
-        return bias
-    if one == four:
-        return f"{bias} (1H confirms)"
-    if one in ("BULLISH", "BEARISH"):
-        return f"{bias} (1H pullback)"     # the 4H bias does not change
-    return f"{bias} (1H unclear)"
-
-
-def message(symbol, tf, direction, levels, market_trend):
+def message(symbol, tf, direction, levels):
     bull = direction == "BULLISH"
     return "\n".join([
         f"<b>{'🟢' if bull else '🔴'} {symbol} {direction} CRT</b>", "",
         f"Symbol: {symbol}", f"Timeframe: {tf}", "",
         f"Liquidity Swept: {'Downside' if bull else 'Upside'}",
-        f"Direction: {direction.title()}.   Trend: {market_trend}", "",
+        f"Direction: {direction.title()}", "",
         f"Key Level: {'YES (' + ', '.join(levels) + ')' if levels else 'NO'}",
         "Status: CONFIRMED", "",
-        "Trade at your own risk. This is not financial advice."])
+        "No setup is guaranteed, and you're responsible for your own trades."])
 
 
 def send(text):
@@ -350,8 +300,7 @@ def scan(now, history, fetcher=fetch, sender=send):
                     if key in history:
                         continue
                     if sender(message(symbol, tf, direction,
-                                      key_levels(candles, direction),
-                                      market_trend(hourly, session, now))):
+                                      key_levels(candles, direction))):
                         history[key] = {"sent_utc": now.isoformat(), "sweep": sweep,
                                         "close": second["close"], "ref_high": ref["high"],
                                         "ref_low": ref["low"]}
@@ -393,8 +342,7 @@ def early_warnings(now, history, fetcher=None, sender=send, stage=5):
                     sent = f"{stage}MIN|{key}"
                     if sent in history:
                         continue
-                    text = message(symbol, tf, direction, key_levels(candles, direction),
-                                   market_trend(hourly, session, now))
+                    text = message(symbol, tf, direction, key_levels(candles, direction))
                     text = text.replace(" CRT</b>", " CRT, IN PROGRESS</b>").replace(
                         "Status: CONFIRMED",
                         f"Status: IN PROGRESS, closes in about {round(left.seconds / 60)} min")
