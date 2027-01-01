@@ -18,8 +18,7 @@ SYMBOLS = {
     "GBP/AUD": ("GBPAUD=X", 5, "ny"), "NZD/CHF": ("NZDCHF=X", 5, "ny"),
     "XAU/USD": ("GC=F", 2, "ny"),      # COMEX gold futures, not spot
     "BTC/USD": ("BTC-USD", 2, "utc"), "ETH/USD": ("ETH-USD", 2, "utc"),
-    "NASDAQ": ("NQ=F", 2, "ny"),      "JP225": ("NIY=F", 0, "ny"),
-    "DOW JONES": ("YM=F", 0, "ny"),   "USOIL": ("CL=F", 2, "ny"),
+    "NASDAQ": ("NQ=F", 2, "ny"),      
 }
 TIMEFRAMES = {"4H": ("4h", timedelta(hours=4)), "1D": ("1D", timedelta(days=1)),
               "1W": ("W-SUN", timedelta(days=7))}
@@ -145,9 +144,9 @@ def key_levels(candles, direction):
     for i in range(max(0, n - 1 - RECENT), n - 1):
         low = past[i]["low"]
         if two["low"] < low < two["close"] and all(x["low"] >= low for x in past[i + 1:]):
-            zones.add("Previous " + side)
+            zones.add("Old " + side)
     for name in ("FVG", "OB", "V Shape", "A Shape",
-                 "Old " + side, "Previous " + side):
+                 "Old " + side):
         if name in zones:
             found.append(name)
     return found
@@ -162,7 +161,7 @@ def message(symbol, tf, direction, levels):
         f"Direction: {direction.title()}", "",
         f"Key Level: {'YES (' + ', '.join(levels) + ')' if levels else 'NO'}",
         "Status: CONFIRMED", "",
-        "No setup is guaranteed, and you're responsible for your own trades."])
+        "Note: No setup is guaranteed"])
 
 
 def send(text):
@@ -186,7 +185,7 @@ DERIV = {"CAD=X": "frxUSDCAD", "EURJPY=X": "frxEURJPY", "EURGBP=X": "frxEURGBP",
          "EURUSD=X": "frxEURUSD", "GBPUSD=X": "frxGBPUSD", "JPY=X": "frxUSDJPY",
          "GBPJPY=X": "frxGBPJPY", "AUDUSD=X": "frxAUDUSD", "NZDUSD=X": "frxNZDUSD",
          "CHF=X": "frxUSDCHF", "GC=F": "frxXAUUSD", "BTC-USD": "cryBTCUSD",
-         "ETH-USD": "cryETHUSD", "NIY=F": "OTC_N225"}
+         "ETH-USD": "cryETHUSD"}
 DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
 
@@ -312,7 +311,7 @@ def scan(now, history, fetcher=fetch, sender=send):
 
 
 # live feed for the 5-minute warning (indices only)
-EARLY = {"NASDAQ": "OTC_NDX", "JP225": "OTC_N225", "DOW JONES": "OTC_DJI"}
+EARLY = {"NASDAQ": "OTC_NDX"}
 
 
 def early_warnings(now, history, fetcher=None, sender=send, stage=5):
